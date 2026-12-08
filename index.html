@@ -1,0 +1,639 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Super Striker Showdown — Pocket Soccer</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { height:100%; background:#0b1f14; overflow:hidden;
+    font-family:"Segoe UI",system-ui,-apple-system,Arial,sans-serif; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    background:radial-gradient(1200px 700px at 50% 30%, #123524 0%, #0b1f14 70%); }
+  #stage { position:relative; width:min(96vw, 960px); aspect-ratio:16/9; }
+  canvas { width:100%; height:100%; display:block; border-radius:14px;
+    box-shadow:0 18px 50px rgba(0,0,0,.55), 0 0 0 4px rgba(255,255,255,.06); cursor:pointer; }
+  #hint { position:absolute; left:0; right:0; bottom:-30px; text-align:center;
+    color:#9fc7ad; font-size:13px; letter-spacing:.4px; }
+  #hint b { color:#e8f5ec; }
+  /* Touch controls (shown only on coarse pointers) */
+  #touch { display:none; position:absolute; inset:0; pointer-events:none; }
+  @media (pointer:coarse) { #touch { display:block; } }
+  .tbtn { position:absolute; bottom:14px; width:64px; height:64px; border-radius:50%;
+    background:rgba(255,255,255,.16); border:2px solid rgba(255,255,255,.35);
+    color:#fff; font-weight:700; font-size:12px; display:flex; align-items:center;
+    justify-content:center; pointer-events:auto; user-select:none; -webkit-user-select:none; }
+  .tbtn:active { background:rgba(255,255,255,.35); }
+  #tShoot { right:16px; background:rgba(255,176,0,.35); border-color:#ffb000; width:76px; height:76px; }
+  #tSprint { right:104px; }
+  #tUp { left:16px; bottom:86px; } #tDown { left:16px; bottom:14px; }
+  #tLeft { left:88px; bottom:50px; } #tRight { left:160px; bottom:50px; }
+  #tUp,#tDown,#tLeft,#tRight { width:56px; height:56px; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="stage">
+    <canvas id="game" width="960" height="540"></canvas>
+    <div id="touch">
+      <div class="tbtn" id="tUp">▲</div><div class="tbtn" id="tDown">▼</div>
+      <div class="tbtn" id="tLeft">◀</div><div class="tbtn" id="tRight">▶</div>
+      <div class="tbtn" id="tSprint">SPRINT</div>
+      <div class="tbtn" id="tShoot">SHOOT</div>
+    </div>
+  </div>
+  <div id="hint"><b>WASD / Arrows</b> move &nbsp;·&nbsp; <b>Hold SPACE</b> to charge, release to shoot &nbsp;·&nbsp; <b>SHIFT</b> sprint &nbsp;·&nbsp; <b>P</b> pause &nbsp;·&nbsp; <b>M</b> mute &nbsp;·&nbsp; <b>R</b> restart</div>
+</div>
+<script>
+"use strict";
+/* =====================================================================
+   SUPER STRIKER SHOWDOWN — a pocket soccer match vs the computer.
+   One file, no assets, no network. Canvas 2D + WebAudio bleeps.
+   You (blue #10) attack the RIGHT goal. First to the final whistle
+   (120 seconds) wins. Difficulty ramps up every 30 seconds.
+   ===================================================================== */
+
+// ---- Shared constants (main.ts mirrors these for its demo match) ----
+const W = 960, H = 540;
+const GOAL_W = 14, GOAL_H = 150;          // goal mouth depth / height
+const FIELD = { x: 40, y: 40, w: 880, h: 460 };
+const CENTER = { x: W / 2, y: H / 2 };
+const MATCH_SECONDS = 120;
+const FRICTION = 0.985;                   // ball slowdown per tick (60 Hz)
+const BALL_R = 9;
+const PLAYER_R = 16;
+const DIFFS = [
+  { name: "AMATEUR",    aiSpeed: 2.1, aiReact: 0.55, gkSpeed: 2.4, shotPow: 7.5, label: "Warm-up pace" },
+  { name: "SEMI-PRO",   aiSpeed: 2.6, aiReact: 0.75, gkSpeed: 3.0, shotPow: 9.0, label: "A real test" },
+  { name: "WORLD CLASS",aiSpeed: 3.1, aiReact: 0.95, gkSpeed: 3.7, shotPow: 10.5, label: "Good luck. Seriously." },
+];
+const $ = (id) => document.getElementById(id);
+const canvas = $("game"), ctx = canvas.getContext("2d");
+
+// ---- Tiny seeded RNG (only for cosmetic crowd / confetti) ----
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---- Game state ----
+const S = {
+  screen: "title",        // title | play | pause | over
+  diff: 1,                // difficulty index
+  scoreYou: 0, scoreAi: 0,
+  timeLeft: MATCH_SECONDS,
+  elapsed: 0,
+  level: 1,               // ramps every 30 s
+  muted: false,
+  shake: 0,
+  banner: null,           // {text, sub, t}
+  goalFlash: 0,
+  charge: 0, charging: false,
+  best: 0,                // best goal difference, localStorage
+  particles: [],
+  crowd: [],
+  kickoffT: 0,
+  winner: "",
+  stats: { shots: 0, onTarget: 0, saves: 0, tackles: 0 },
+};
+try { S.best = parseInt(localStorage.getItem("sss_best") || "0", 10) || 0; } catch (e) {}
+
+// ---- Entities ----
+function mkPlayer(x, y, color, num, isGk) {
+  return { x, y, vx: 0, vy: 0, r: PLAYER_R, color, num, isGk: !!isGk,
+           speed: 3.2, hasBall: false, stun: 0, dive: 0, diveX: 0, diveY: 0 };
+}
+const you = mkPlayer(300, 270, "#1e88e5", 10, false);
+const mate = mkPlayer(380, 180, "#42a5f5", 7, false);   // teammate (simple support AI)
+const gkYou = mkPlayer(FIELD.x + 18, 270, "#ffb300", 1, true);
+const foe = mkPlayer(660, 270, "#e53935", 9, false);
+const foe2 = mkPlayer(600, 380, "#ef5350", 8, false);
+const gkFoe = mkPlayer(FIELD.x + FIELD.w - 18, 270, "#ffb300", 1, true);
+const ball = { x: CENTER.x, y: CENTER.y, vx: 0, vy: 0, r: BALL_R, spin: 0, owner: null, lastTouch: null };
+const players = [you, mate, gkYou, foe, foe2, gkFoe];
+
+// ---- Input ----
+const keys = {};
+const touch = { up: false, down: false, left: false, right: false, sprint: false, shoot: false };
+let shootHeld = false, shootReleased = false;
+addEventListener("keydown", (e) => {
+  if (["ArrowUp","ArrowDown","ArrowLeft","ArrowRight"," "].includes(e.key)) e.preventDefault();
+  if (!keys[e.key]) { if (e.key === " ") shootHeld = true; }
+  keys[e.key] = true;
+  if (e.key === "p" || e.key === "P") togglePause();
+  if (e.key === "m" || e.key === "M") { S.muted = !S.muted; }
+  if (e.key === "r" || e.key === "R") { if (S.screen === "play" || S.screen === "over") startMatch(S.diff); }
+  if (e.key === "Enter") {
+    if (S.screen === "title") startMatch(S.diff);
+    else if (S.screen === "over") startMatch(S.diff);
+  }
+  if (e.key >= "1" && e.key <= "3" && S.screen === "title") { S.diff = +e.key - 1; }
+});
+addEventListener("keyup", (e) => {
+  keys[e.key] = false;
+  if (e.key === " ") { shootHeld = false; shootReleased = true; }
+});
+function bindTouch(id, prop) {
+  const el = $(id);
+  const on = (e) => { e.preventDefault(); touch[prop] = true; };
+  const off = (e) => { e.preventDefault(); touch[prop] = false; };
+  el.addEventListener("touchstart", on, { passive: false });
+  el.addEventListener("touchend", off); el.addEventListener("touchcancel", off);
+  el.addEventListener("mousedown", on); el.addEventListener("mouseup", off);
+}
+bindTouch("tUp","up"); bindTouch("tDown","down"); bindTouch("tLeft","left"); bindTouch("tRight","right");
+bindTouch("tSprint","sprint"); bindTouch("tShoot","shoot");
+canvas.addEventListener("click", () => {
+  if (S.screen === "title") startMatch(S.diff);
+  else if (S.screen === "over") startMatch(S.diff);
+});
+
+// ---- Crowd (cosmetic) ----
+(function buildCrowd() {
+  const rnd = mulberry32(20261207);
+  const cols = ["#f5f5f5","#ffcc80","#90caf9","#ef9a9a","#fff59d","#a5d6a7","#ce93d8"];
+  for (let i = 0; i < 220; i++) {
+    const top = rnd() < 0.5;
+    S.crowd.push({ x: 24 + rnd() * 912, y: top ? 8 + rnd() * 22 : 510 + rnd() * 22,
+                   c: cols[(rnd() * cols.length) | 0], j: rnd() * Math.PI * 2, s: 2 + rnd() * 2 });
+  }
+})();
+
+// ---- Sound: tiny WebAudio synth, no assets ----
+let AC = null;
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } }
+  if (AC && AC.state === "suspended") AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo) {
+  if (S.muted) return; const a = ac(); if (!a) return;
+  const o = a.createOscillator(), g = a.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, a.currentTime);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, a.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.12, a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, a.currentTime + dur);
+  o.connect(g).connect(a.destination); o.start(); o.stop(a.currentTime + dur);
+}
+function noiseBurst(dur, vol) {
+  if (S.muted) return; const a = ac(); if (!a) return;
+  const len = a.sampleRate * dur, buf = a.createBuffer(1, len, a.sampleRate), d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = a.createBufferSource(), g = a.createGain();
+  src.buffer = buf; g.gain.value = vol || 0.2;
+  src.connect(g).connect(a.destination); src.start();
+}
+const sfx = {
+  kick()  { tone(160, 0.09, "square", 0.10, 70); noiseBurst(0.05, 0.08); },
+  whistle(n) { for (let i = 0; i < (n || 1); i++) setTimeout(() => tone(2350, 0.16, "square", 0.06), i * 200); },
+  goal()  { tone(523, 0.12, "triangle", 0.14); setTimeout(() => tone(659, 0.12, "triangle", 0.14), 110);
+            setTimeout(() => tone(784, 0.3, "triangle", 0.16), 220); noiseBurst(0.7, 0.22); },
+  save()  { tone(300, 0.15, "sawtooth", 0.08, 140); },
+  click() { tone(660, 0.05, "sine", 0.08); },
+};
+
+// ---- Helpers ----
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const angTo = (a, b) => Math.atan2(b.y - a.y, b.x - a.x);
+function banner(text, sub, dur) { S.banner = { text, sub: sub || "", t: dur || 1.6, max: dur || 1.6 }; }
+function burst(x, y, color, n, pow) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, s = (1 + Math.random() * pow);
+    S.particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 1.5,
+      life: 0.7 + Math.random() * 0.6, max: 1.2, c: color, r: 2 + Math.random() * 3 });
+  }
+}
+function setBannerLevel() {
+  S.level = 1 + Math.floor(S.elapsed / 30);
+  if (S.level > 1) banner("SPEED UP!", "Level " + S.level + " — the reds get faster", 1.4);
+}
+
+// ---- Match flow ----
+function resetPositions(kickoffForYou) {
+  you.x = 300; you.y = 270; you.vx = you.vy = 0;
+  mate.x = 380; mate.y = 180; mate.vx = mate.vy = 0;
+  gkYou.x = FIELD.x + 18; gkYou.y = 270; gkYou.vx = gkYou.vy = 0;
+  foe.x = 660; foe.y = 270; foe.vx = foe.vy = 0;
+  foe2.x = 600; foe2.y = 380; foe2.vx = foe2.vy = 0;
+  gkFoe.x = FIELD.x + FIELD.w - 18; gkFoe.y = 270; gkFoe.vx = gkFoe.vy = 0;
+  ball.x = CENTER.x; ball.y = CENTER.y; ball.vx = ball.vy = 0; ball.owner = null;
+  S.kickoffT = 1.2;
+}
+function startMatch(diff) {
+  S.diff = diff; S.scoreYou = 0; S.scoreAi = 0; S.timeLeft = MATCH_SECONDS;
+  S.elapsed = 0; S.level = 1; S.particles = []; S.charge = 0; S.charging = false;
+  S.stats = { shots: 0, onTarget: 0, saves: 0, tackles: 0 };
+  S.screen = "play"; resetPositions(true);
+  banner("KICK OFF!", DIFFS[diff].name + " — " + DIFFS[diff].label, 1.8);
+  sfx.whistle(1);
+}
+function togglePause() {
+  if (S.screen === "play") { S.screen = "pause"; }
+  else if (S.screen === "pause") { S.screen = "play"; }
+}
+function endMatch() {
+  S.screen = "over";
+  S.winner = S.scoreYou > S.scoreAi ? "YOU WIN!" : S.scoreYou < S.scoreAi ? "YOU LOSE" : "DRAW!";
+  const gd = S.scoreYou - S.scoreAi;
+  if (gd > S.best) { S.best = gd; try { localStorage.setItem("sss_best", String(gd)); } catch (e) {} }
+  sfx.whistle(3);
+}
+function goal(scoredByYou) {
+  if (scoredByYou) { S.scoreYou++; S.goalFlash = 1; } else { S.scoreAi++; S.goalFlash = -1; }
+  S.shake = 14;
+  burst(ball.x, ball.y, scoredByYou ? "#1e88e5" : "#e53935", 46, 5);
+  burst(ball.x, ball.y, "#ffd54f", 30, 4);
+  banner(scoredByYou ? "GOOOAL!" : "CONCEDED…", scoredByYou ? "What a strike! " + S.scoreYou + "–" + S.scoreAi
+    : "The reds hit back. " + S.scoreYou + "–" + S.scoreAi, 2.0);
+  if (scoredByYou) sfx.goal(); else sfx.whistle(1);
+  resetPositions(!scoredByYou);
+}
+
+// ---- Shooting ----
+function shoot(p, power, dirX, dirY) {
+  const sp = 6 + power * 8;
+  ball.vx = dirX * sp; ball.vy = dirY * sp;
+  ball.owner = null; ball.lastTouch = p;
+  S.stats.shots++;
+  const gx = (p === you || p === mate || p === gkYou) ? FIELD.x + FIELD.w : FIELD.x;
+  const gy = CENTER.y;
+  if (Math.abs(angTo(ball, { x: gx, y: gy }) - Math.atan2(dirY, dirX)) < 0.5) S.stats.onTarget++;
+  sfx.kick();
+}
+// Player shot: hold SPACE to charge, release to fire at the right goal.
+function playerShootLogic() {
+  const wantShoot = shootHeld || touch.shoot;
+  if (ball.owner === you || ball.owner === mate) {
+    if (wantShoot) { S.charging = true; S.charge = Math.min(1, S.charge + 0.022); }
+  }
+  if (shootReleased) {
+    shootReleased = false;
+    if (S.charging && (ball.owner === you || ball.owner === mate)) {
+      const p = ball.owner;
+      const aimY = (keys["ArrowUp"] || keys["w"] || keys["W"] || touch.up ? -0.55 : 0)
+                 + (keys["ArrowDown"] || keys["s"] || keys["S"] || touch.down ? 0.55 : 0);
+      const len = Math.hypot(1, aimY);
+      shoot(p, S.charge, 1 / len, aimY / len);
+      S.charging = false; S.charge = 0;
+    } else { S.charging = false; S.charge = 0; }
+  }
+  if (!wantShoot && S.charging) { S.charge = Math.max(0, S.charge - 0.05); }
+}
+
+// ---- Movement & AI ----
+function movePlayer(p, dx, dy, speed) {
+  const len = Math.hypot(dx, dy) || 1;
+  p.x = clamp(p.x + (dx / len) * speed, FIELD.x + p.r, FIELD.x + FIELD.w - p.r);
+  p.y = clamp(p.y + (dy / len) * speed, FIELD.y + p.r, FIELD.y + FIELD.h - p.r);
+}
+function playerControl() {
+  let dx = (keys["ArrowRight"] || keys["d"] || keys["D"] || touch.right ? 1 : 0)
+         - (keys["ArrowLeft"] || keys["a"] || keys["A"] || touch.left ? 1 : 0);
+  let dy = (keys["ArrowDown"] || keys["s"] || keys["S"] || touch.down ? 1 : 0)
+         - (keys["ArrowUp"] || keys["w"] || keys["W"] || touch.up ? 1 : 0);
+  const sprint = keys["Shift"] || touch.sprint;
+  const sp = sprint ? 4.6 : 3.2;
+  if (dx || dy) movePlayer(you, dx, dy, sp);
+  // teammate: drift into space ahead of the ball
+  const tx = clamp(ball.x - 90, FIELD.x + 60, FIELD.x + FIELD.w - 120);
+  const ty = ball.y < CENTER.y ? ball.y + 110 : ball.y - 110;
+  movePlayer(mate, tx - mate.x, ty - mate.y, 2.2);
+}
+function aiControl(dt) {
+  const d = DIFFS[S.diff];
+  const boost = 1 + (S.level - 1) * 0.12;
+  // Striker chases the ball, dribbles at your goal, shoots when close.
+  const bs = d.aiSpeed * boost;
+  if (ball.owner === foe || ball.owner === foe2) {
+    const carrier = ball.owner;
+    movePlayer(carrier, (FIELD.x - carrier.x), (CENTER.y - carrier.y) + (carrier.y > CENTER.y ? -30 : 30), bs);
+    if (carrier.x < FIELD.x + 220 && Math.random() < d.aiReact * 0.06) {
+      const a = angTo(carrier, { x: FIELD.x, y: CENTER.y + (Math.random() - 0.5) * 90 });
+      shoot(carrier, 0.55 + Math.random() * 0.4, Math.cos(a), Math.sin(a));
+    }
+  } else if (!ball.owner) {
+    const chaser = dist(foe, ball) < dist(foe2, ball) ? foe : foe2;
+    const other = chaser === foe ? foe2 : foe;
+    movePlayer(chaser, ball.x - chaser.x, ball.y - chaser.y, bs);
+    movePlayer(other, (FIELD.x + FIELD.w * 0.55) - other.x, CENTER.y - other.y, bs * 0.7);
+  } else {
+    // you have the ball: press it, try a tackle
+    const chaser = dist(foe, ball) < dist(foe2, ball) ? foe : foe2;
+    movePlayer(chaser, ball.x - chaser.x, ball.y - chaser.y, bs * 1.05);
+    if (dist(chaser, ball) < PLAYER_R + BALL_R + 4 && Math.random() < 0.05) {
+      ball.owner = chaser; S.stats.tackles++; // "tackled" — they win it
+      burst(ball.x, ball.y, "#ffffff", 8, 2);
+    }
+  }
+  // Goalkeepers: track the ball, dive at shots.
+  goalkeeper(gkFoe, ball, d.gkSpeed * boost, FIELD.x + FIELD.w - 18, 1);
+  goalkeeper(gkYou, ball, 2.6, FIELD.x + 18, -1);
+}
+function goalkeeper(gk, b, speed, homeX, dir) {
+  const targetY = clamp(b.y, CENTER.y - GOAL_H / 2 + 10, CENTER.y + GOAL_H / 2 - 10);
+  const ballComing = (dir > 0 && b.vx < -4) || (dir < 0 && b.vx > 4);
+  const nearGoal = (dir > 0 && b.x > FIELD.x + FIELD.w - 260) || (dir < 0 && b.x < FIELD.x + 260);
+  if (ballComing && nearGoal && Math.abs(b.y - CENTER.y) < GOAL_H) {
+    // dive: burst toward the ball's line
+    gk.dive = 14; gk.diveX = (b.x - gk.x) * 0.12; gk.diveY = (b.y - gk.y) * 0.12;
+  }
+  if (gk.dive > 0) {
+    gk.x += gk.diveX; gk.y += gk.diveY; gk.dive--;
+  } else {
+    const dy = targetY - gk.y;
+    gk.y = clamp(gk.y + clamp(dy, -speed, speed), FIELD.y + gk.r, FIELD.y + FIELD.h - gk.r);
+    gk.x += (homeX - gk.x) * 0.1;
+  }
+}
+
+// ---- Ball physics ----
+function ballPhysics() {
+  if (ball.owner) {
+    const o = ball.owner;
+    ball.x = o.x + (o === you || o === mate || o === gkYou ? 20 : -20);
+    ball.y = o.y + 4; ball.vx = 0; ball.vy = 0;
+    // a defender can steal it by touch
+    for (const p of players) {
+      if (p === o) continue;
+      const sameSide = (p === you || p === mate || p === gkYou) === (o === you || o === mate || o === gkYou);
+      if (!sameSide && dist(p, ball) < PLAYER_R + BALL_R - 2) {
+        if (p.isGk) { ball.owner = null; ball.vx = (p === gkFoe ? -1 : 1) * 6; ball.vy = (Math.random() - 0.5) * 6;
+                      S.stats.saves++; sfx.save(); burst(ball.x, ball.y, "#ffd54f", 14, 3); }
+        else if (Math.random() < 0.25) { ball.owner = p; S.stats.tackles++; }
+      }
+    }
+    return;
+  }
+  ball.x += ball.vx; ball.y += ball.vy;
+  ball.vx *= FRICTION; ball.vy *= FRICTION;
+  ball.spin += Math.hypot(ball.vx, ball.vy) * 0.4;
+  if (Math.hypot(ball.vx, ball.vy) < 0.08) { ball.vx = 0; ball.vy = 0; }
+  // pick up a loose ball
+  for (const p of players) {
+    if (p.stun > 0) continue;
+    if (dist(p, ball) < PLAYER_R + BALL_R - 2) {
+      const fast = Math.hypot(ball.vx, ball.vy) > 7;
+      if (p.isGk && fast) {
+        // keeper parries a rocket
+        ball.vx = (p === gkFoe ? -1 : 1) * (4 + Math.random() * 3);
+        ball.vy = (Math.random() - 0.5) * 7;
+        S.stats.saves++; sfx.save(); burst(ball.x, ball.y, "#ffd54f", 14, 3);
+      } else if (!fast) {
+        ball.owner = p;
+        if (p === you || p === mate) { /* your ball */ }
+      }
+    }
+  }
+  // walls: bounce everywhere except the goal mouths
+  const inMouth = Math.abs(ball.y - CENTER.y) < GOAL_H / 2 - 4;
+  if (ball.y - ball.r < FIELD.y) { ball.y = FIELD.y + ball.r; ball.vy = Math.abs(ball.vy) * 0.7; }
+  if (ball.y + ball.r > FIELD.y + FIELD.h) { ball.y = FIELD.y + FIELD.h - ball.r; ball.vy = -Math.abs(ball.vy) * 0.7; }
+  if (!inMouth) {
+    if (ball.x - ball.r < FIELD.x) { ball.x = FIELD.x + ball.r; ball.vx = Math.abs(ball.vx) * 0.7; }
+    if (ball.x + ball.r > FIELD.x + FIELD.w) { ball.x = FIELD.x + FIELD.w - ball.r; ball.vx = -Math.abs(ball.vx) * 0.7; }
+  }
+  // GOAL!
+  if (ball.x < FIELD.x - 4) { goal(false); return; }
+  if (ball.x > FIELD.x + FIELD.w + 4) { goal(true); return; }
+}
+
+// ---- Update ----
+let last = performance.now();
+function tick(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  if (S.screen === "play") {
+    if (S.kickoffT > 0) { S.kickoffT -= dt; }
+    else {
+      S.elapsed += dt; S.timeLeft = Math.max(0, MATCH_SECONDS - S.elapsed);
+      const lv = 1 + Math.floor(S.elapsed / 30);
+      if (lv !== S.level) { S.level = lv; banner("SPEED UP!", "Level " + lv + " — the reds get faster", 1.4); }
+      if (S.timeLeft <= 0) { endMatch(); }
+      playerControl(); aiControl(dt); playerShootLogic(); ballPhysics();
+    }
+  }
+  if (S.banner) { S.banner.t -= dt; if (S.banner.t <= 0) S.banner = null; }
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 30);
+  if (S.goalFlash !== 0) S.goalFlash *= 0.96;
+  for (const p of S.particles) { p.x += p.vx; p.y += p.vy; p.vy += 0.12; p.life -= dt; }
+  S.particles = S.particles.filter((p) => p.life > 0);
+  draw();
+  requestAnimationFrame(tick);
+}
+
+// ---- Drawing ----
+function drawPitch() {
+  // mow stripes
+  for (let i = 0; i < 8; i++) {
+    ctx.fillStyle = i % 2 ? "#2f9e44" : "#34a853";
+    ctx.fillRect(FIELD.x + (i * FIELD.w) / 8, FIELD.y, FIELD.w / 8, FIELD.h);
+  }
+  ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.lineWidth = 3;
+  ctx.strokeRect(FIELD.x, FIELD.y, FIELD.w, FIELD.h);
+  ctx.beginPath(); ctx.moveTo(CENTER.x, FIELD.y); ctx.lineTo(CENTER.x, FIELD.y + FIELD.h); ctx.stroke();
+  ctx.beginPath(); ctx.arc(CENTER.x, CENTER.y, 70, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(CENTER.x, CENTER.y, 5, 0, Math.PI * 2); ctx.fillStyle = "#fff"; ctx.fill();
+  // boxes
+  ctx.strokeRect(FIELD.x, CENTER.y - 110, 110, 220);
+  ctx.strokeRect(FIELD.x + FIELD.w - 110, CENTER.y - 110, 110, 220);
+  ctx.strokeRect(FIELD.x, CENTER.y - 60, 46, 120);
+  ctx.strokeRect(FIELD.x + FIELD.w - 46, CENTER.y - 60, 46, 120);
+  ctx.beginPath(); ctx.arc(FIELD.x + 110, CENTER.y, 4, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(FIELD.x + FIELD.w - 110, CENTER.y, 4, 0, Math.PI * 2); ctx.fill();
+}
+function drawGoal(x, flip) {
+  ctx.fillStyle = "#e8e8e8";
+  ctx.fillRect(x - (flip ? GOAL_W : 0), CENTER.y - GOAL_H / 2, GOAL_W, GOAL_H);
+  ctx.strokeStyle = "rgba(0,0,0,.25)"; ctx.lineWidth = 1;
+  for (let gy = CENTER.y - GOAL_H / 2; gy < CENTER.y + GOAL_H / 2; gy += 12) {
+    ctx.beginPath(); ctx.moveTo(x - (flip ? GOAL_W : 0), gy); ctx.lineTo(x + (flip ? 0 : GOAL_W), gy); ctx.stroke();
+  }
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 3;
+  ctx.strokeRect(x - (flip ? GOAL_W : 0), CENTER.y - GOAL_H / 2, GOAL_W, GOAL_H);
+}
+function drawPlayer(p) {
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  // shadow
+  ctx.fillStyle = "rgba(0,0,0,.25)";
+  ctx.beginPath(); ctx.ellipse(3, 10, 14, 5, 0, 0, Math.PI * 2); ctx.fill();
+  if (p.dive > 0) ctx.rotate(p.diveX > 0 ? 0.9 : -0.9);
+  ctx.fillStyle = p.color;
+  ctx.beginPath(); ctx.arc(0, 0, p.r, 0, Math.PI * 2); ctx.fill();
+  ctx.lineWidth = 2.5; ctx.strokeStyle = "rgba(255,255,255,.85)"; ctx.stroke();
+  ctx.fillStyle = "#fff"; ctx.font = "bold 13px Arial"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(String(p.num), 0, 1);
+  if (p === you) {
+    ctx.strokeStyle = "#ffd54f"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(0, 0, p.r + 5, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawBall() {
+  ctx.save(); ctx.translate(ball.x, ball.y);
+  ctx.fillStyle = "rgba(0,0,0,.25)";
+  ctx.beginPath(); ctx.ellipse(2, 7, 8, 3.5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.beginPath(); ctx.arc(0, 0, ball.r, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = "#222"; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.fillStyle = "#222";
+  ctx.save(); ctx.rotate(ball.spin * 0.05);
+  ctx.beginPath(); ctx.arc(0, 0, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(5, -4, 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(-5, 3, 1.8, 0, Math.PI * 2); ctx.fill();
+  ctx.restore(); ctx.restore();
+}
+function drawCrowd() {
+  const jump = S.goalFlash !== 0 ? 3 : 0;
+  for (const c of S.crowd) {
+    ctx.fillStyle = c.c;
+    ctx.fillRect(c.x, c.y - (jump ? Math.abs(Math.sin(c.j + performance.now() / 130)) * jump : 0), c.s + 1, c.s + 2);
+  }
+}
+function drawHUD() {
+  // scoreboard
+  ctx.fillStyle = "rgba(0,0,0,.55)";
+  roundRect(W / 2 - 150, 8, 300, 46, 10); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.font = "bold 24px Arial"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  const t = Math.ceil(S.timeLeft);
+  ctx.fillText("YOU " + S.scoreYou + " – " + S.scoreAi + " CPU", W / 2 - 30, 32);
+  ctx.fillStyle = S.timeLeft <= 10 ? "#ff5252" : "#ffd54f";
+  ctx.font = "bold 22px Arial";
+  ctx.fillText(String(Math.floor(t / 60)) + ":" + String(t % 60).padStart(2, "0"), W / 2 + 118, 32);
+  // level + difficulty
+  ctx.fillStyle = "rgba(0,0,0,.45)"; roundRect(12, 8, 168, 30, 8); ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.font = "bold 13px Arial"; ctx.textAlign = "left";
+  ctx.fillText("LEVEL " + S.level + " · " + DIFFS[S.diff].name, 22, 24);
+  // charge meter
+  if (S.charging) {
+    ctx.fillStyle = "rgba(0,0,0,.55)"; roundRect(W / 2 - 110, H - 34, 220, 20, 10); ctx.fill();
+    ctx.fillStyle = S.charge > 0.66 ? "#ff5252" : S.charge > 0.33 ? "#ffb300" : "#69f0ae";
+    roundRect(W / 2 - 104, H - 30, 208 * S.charge, 12, 6); ctx.fill();
+    ctx.fillStyle = "#fff"; ctx.font = "bold 11px Arial"; ctx.textAlign = "center";
+    ctx.fillText("POWER — release SPACE to shoot!", W / 2, H - 44);
+  }
+  if (S.muted) { ctx.fillStyle = "#fff"; ctx.font = "13px Arial"; ctx.textAlign = "right"; ctx.fillText("🔇 muted", W - 14, 24); }
+}
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.closePath();
+}
+function drawTitle() {
+  ctx.fillStyle = "rgba(4,20,10,.72)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#ffd54f"; ctx.font = "bold 58px Arial";
+  ctx.fillText("SUPER STRIKER", W / 2, 108);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 58px Arial";
+  ctx.fillText("SHOWDOWN", W / 2, 168);
+  ctx.fillStyle = "#a5d6a7"; ctx.font = "20px Arial";
+  ctx.fillText("A 2-minute pocket soccer match — you vs the computer.", W / 2, 208);
+  ctx.fillText("Dribble, charge your shot, beat the keeper. First to the whistle wins.", W / 2, 236);
+  // difficulty cards
+  DIFFS.forEach((d, i) => {
+    const x = W / 2 - 330 + i * 220, y = 272, w = 200, h = 96;
+    ctx.fillStyle = i === S.diff ? "rgba(255,213,79,.92)" : "rgba(255,255,255,.12)";
+    roundRect(x, y, w, h, 12); ctx.fill();
+    ctx.fillStyle = i === S.diff ? "#222" : "#fff"; ctx.font = "bold 20px Arial";
+    ctx.fillText((i + 1) + ". " + d.name, W / 2 - 230 + i * 220, y + 32);
+    ctx.font = "15px Arial"; ctx.fillStyle = i === S.diff ? "#444" : "#cfd8dc";
+    ctx.fillText(d.label, W / 2 - 230 + i * 220, y + 60);
+    ctx.font = "13px Arial"; ctx.fillText("Press " + (i + 1) + " or click", W / 2 - 230 + i * 220, y + 82);
+  });
+  ctx.fillStyle = "#fff"; ctx.font = "bold 24px Arial";
+  ctx.fillText("▶  CLICK or press ENTER to kick off", W / 2, 420);
+  ctx.fillStyle = "#9fc7ad"; ctx.font = "16px Arial";
+  ctx.fillText("Move: WASD / Arrows · Hold SPACE to charge a shot · SHIFT sprint · P pause", W / 2, 456);
+  if (S.best !== 0) {
+    ctx.fillStyle = "#ffd54f"; ctx.font = "bold 16px Arial";
+    ctx.fillText("Best goal difference so far: " + (S.best > 0 ? "+" : "") + S.best, W / 2, 488);
+  }
+}
+function drawPause() {
+  ctx.fillStyle = "rgba(4,20,10,.66)"; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.font = "bold 44px Arial";
+  ctx.fillText("PAUSED", W / 2, 250);
+  ctx.font = "18px Arial"; ctx.fillStyle = "#cfd8dc";
+  ctx.fillText("Press P to resume · R to restart · M to mute", W / 2, 292);
+}
+function drawOver() {
+  ctx.fillStyle = "rgba(4,20,10,.78)"; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.fillStyle = S.scoreYou > S.scoreAi ? "#69f0ae" : S.scoreYou < S.scoreAi ? "#ff8a80" : "#ffd54f";
+  ctx.font = "bold 56px Arial"; ctx.fillText(S.winner, W / 2, 150);
+  ctx.fillStyle = "#fff"; ctx.font = "bold 40px Arial";
+  ctx.fillText("YOU " + S.scoreYou + " – " + S.scoreAi + " CPU", W / 2, 212);
+  ctx.font = "18px Arial"; ctx.fillStyle = "#cfd8dc";
+  ctx.fillText("Shots: " + S.stats.shots + " · On target: " + S.stats.onTarget +
+    " · Saves made: " + S.stats.saves + " · Tackles lost: " + S.stats.tackles, W / 2, 258);
+  ctx.fillText("Difficulty: " + DIFFS[S.diff].name + " · Best goal difference: " +
+    (S.best > 0 ? "+" : "") + S.best, W / 2, 288);
+  ctx.fillStyle = "#ffd54f"; ctx.font = "bold 24px Arial";
+  ctx.fillText("▶  CLICK or press ENTER to play again", W / 2, 348);
+}
+function draw() {
+  ctx.save();
+  if (S.shake > 0) ctx.translate((Math.random() - 0.5) * S.shake, (Math.random() - 0.5) * S.shake);
+  // surround
+  ctx.fillStyle = "#14532d"; ctx.fillRect(0, 0, W, H);
+  drawCrowd();
+  drawPitch();
+  drawGoal(FIELD.x, false);
+  drawGoal(FIELD.x + FIELD.w, true);
+  // goal flash
+  if (S.goalFlash !== 0) {
+    ctx.fillStyle = S.goalFlash > 0 ? "rgba(105,240,174," + Math.abs(S.goalFlash) * 0.25 + ")"
+                                    : "rgba(255,82,82," + Math.abs(S.goalFlash) * 0.25 + ")";
+    ctx.fillRect(0, 0, W, H);
+  }
+  for (const p of players) drawPlayer(p);
+  drawBall();
+  for (const p of S.particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.c; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawHUD();
+  if (S.banner) {
+    const a = Math.min(1, S.banner.t / 0.4, (S.banner.max - S.banner.t) / 0.15 + 0.6);
+    ctx.globalAlpha = Math.max(0, Math.min(1, a));
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffd54f"; ctx.font = "bold 54px Arial";
+    ctx.shadowColor = "rgba(0,0,0,.6)"; ctx.shadowBlur = 12;
+    ctx.fillText(S.banner.text, W / 2, 250);
+    ctx.shadowBlur = 0;
+    ctx.fillStyle = "#fff"; ctx.font = "20px Arial";
+    ctx.fillText(S.banner.sub, W / 2, 286);
+    ctx.globalAlpha = 1;
+  }
+  if (S.screen === "title") drawTitle();
+  if (S.screen === "pause") drawPause();
+  if (S.screen === "over") drawOver();
+  ctx.restore();
+}
+
+// ---- Screenshot staging (?shot=start|mid|over) ----
+(function stageShot() {
+  const q = new URLSearchParams(location.search).get("shot");
+  if (!q) return;
+  if (q === "mid") {
+    S.screen = "play"; S.scoreYou = 2; S.scoreAi = 1; S.timeLeft = 47; S.elapsed = 73; S.level = 3;
+    you.x = 640; you.y = 300; foe.x = 700; foe.y = 260; mate.x = 560; mate.y = 200;
+    ball.x = 700; ball.y = 320; ball.vx = 9; ball.vy = -2; ball.owner = null;
+    S.charging = true; S.charge = 0.72;
+    banner("GOOOAL!", "What a strike! 2–1", 99);
+  } else if (q === "over") {
+    S.screen = "over"; S.scoreYou = 3; S.scoreAi = 1; S.winner = "YOU WIN!";
+    S.stats = { shots: 11, onTarget: 7, saves: 3, tackles: 4 };
+  }
+})();
+
+draw();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>
